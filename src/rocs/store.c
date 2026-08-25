@@ -242,6 +242,7 @@ struct n00b_store_catalog_entry_t {
     uint64_t            failed_seal_byte_estimate;
     uint32_t            failed_seal_base_address;
     n00b_err_t          failed_seal_last_error;
+    n00b_err_t          failed_seal_last_vfs_error;
 };
 
 struct rocs_store_retired_hot_allocator {
@@ -341,6 +342,10 @@ struct n00b_store_t {
     _Atomic(uint64_t)              hot_worker_range_commits;
     _Atomic(uint64_t)              hot_worker_range_tombstones;
     _Atomic(uint64_t)              seal_active_writer_waits;
+    _Atomic(n00b_err_t)            failed_seal_last_vfs_error;
+    _Atomic(uint64_t)              failed_seal_vfs_no_space;
+    _Atomic(uint64_t)              failed_seal_vfs_io;
+    _Atomic(uint64_t)              failed_seal_vfs_other;
     // Aggregate reader pin count across the store (sealed-shard acquires, record
     // streams, and store pins). Atomic: readers pin/unpin lock-free. A non-zero
     // value blocks store teardown / retired-hot reclaim that would pull storage.
@@ -2545,7 +2550,9 @@ rocs_store_ensure_layout(n00b_store_t *store)
 }
 
 static n00b_result_t(bool)
-rocs_store_sync_if_supported(n00b_store_t *store, n00b_string_t *path)
+rocs_store_sync_if_supported(n00b_store_t  *store,
+                             n00b_string_t *path,
+                             n00b_err_t    *vfs_error)
 {
     auto sync_r = n00b_vfs_sync(store->vfs, path);
     if (n00b_result_is_ok(sync_r)) {
@@ -2554,13 +2561,18 @@ rocs_store_sync_if_supported(n00b_store_t *store, n00b_string_t *path)
     if (n00b_result_get_err(sync_r) == N00B_VFS_ERR_NOT_SUPPORTED) {
         return n00b_result_ok(bool, false);
     }
+    if (vfs_error != nullptr) {
+        *vfs_error = n00b_result_get_err(sync_r);
+    }
     return n00b_result_err(bool, N00B_STORE_ERR_VFS);
 }
 
 static n00b_result_t(bool)
-rocs_store_sync_path_and_parent(n00b_store_t *store, n00b_string_t *path)
+rocs_store_sync_path_and_parent(n00b_store_t  *store,
+                                n00b_string_t *path,
+                                n00b_err_t    *vfs_error)
 {
-    auto sync_r = rocs_store_sync_if_supported(store, path);
+    auto sync_r = rocs_store_sync_if_supported(store, path, vfs_error);
     if (n00b_result_is_err(sync_r)) {
         return sync_r;
     }
@@ -2570,7 +2582,9 @@ rocs_store_sync_path_and_parent(n00b_store_t *store, n00b_string_t *path)
         return n00b_result_err(bool, n00b_result_get_err(parent_r));
     }
 
-    return rocs_store_sync_if_supported(store, n00b_result_get(parent_r));
+    return rocs_store_sync_if_supported(store,
+                                        n00b_result_get(parent_r),
+                                        vfs_error);
 }
 
 static n00b_result_t(bool)
@@ -2579,16 +2593,23 @@ rocs_store_write_vfs_object(n00b_store_t  *store,
                             n00b_buffer_t *data) _kargs
 {
     bool create_exclusive = false;
+    n00b_err_t *vfs_error = nullptr;
 }
 {
     if (store == nullptr || path == nullptr || data == nullptr) {
         return n00b_result_err(bool, N00B_STORE_ERR_ARG);
+    }
+    if (vfs_error != nullptr) {
+        *vfs_error = N00B_VFS_ERR_NONE;
     }
 
     uint32_t flags = N00B_VFS_O_W
                    | (create_exclusive ? N00B_VFS_OPEN_EXCL : 0);
     auto open_r = n00b_vfs_open(store->vfs, path, flags);
     if (n00b_result_is_err(open_r)) {
+        if (vfs_error != nullptr) {
+            *vfs_error = n00b_result_get_err(open_r);
+        }
         return n00b_result_err(bool, N00B_STORE_ERR_VFS);
     }
 
@@ -2597,16 +2618,24 @@ rocs_store_write_vfs_object(n00b_store_t  *store,
 
     auto write_r = n00b_vfs_write(store->vfs, fh, data);
     if (n00b_result_is_err(write_r) || n00b_result_get(write_r) != len) {
+        if (vfs_error != nullptr) {
+            *vfs_error = n00b_result_is_err(write_r)
+                             ? n00b_result_get_err(write_r)
+                             : N00B_VFS_ERR_IO;
+        }
         (void)n00b_vfs_close(store->vfs, fh);
         return n00b_result_err(bool, N00B_STORE_ERR_VFS);
     }
 
     auto close_r = n00b_vfs_close(store->vfs, fh);
     if (n00b_result_is_err(close_r)) {
+        if (vfs_error != nullptr) {
+            *vfs_error = n00b_result_get_err(close_r);
+        }
         return n00b_result_err(bool, N00B_STORE_ERR_VFS);
     }
 
-    return rocs_store_sync_path_and_parent(store, path);
+    return rocs_store_sync_path_and_parent(store, path, vfs_error);
 }
 
 static n00b_result_t(n00b_buffer_t *)
@@ -2684,7 +2713,7 @@ rocs_store_journal_finalize(n00b_store_t *store)
     (void)n00b_vfs_flush(store->vfs, fh);
     (void)n00b_vfs_close(store->vfs, fh);
     if (path != nullptr) {
-        (void)rocs_store_sync_if_supported(store, path);
+        (void)rocs_store_sync_if_supported(store, path, nullptr);
     }
 
     store->journal_fh       = N00B_VFS_FH_INVALID;
@@ -2784,7 +2813,9 @@ rocs_store_journal_append(n00b_store_t *store, n00b_buffer_t *source)
     store->journal_unsynced++;
     if (store->journal_unsynced >= N00B_ROCS_JOURNAL_SYNC_INTERVAL) {
         if (store->journal_path != nullptr) {
-            (void)rocs_store_sync_if_supported(store, store->journal_path);
+            (void)rocs_store_sync_if_supported(store,
+                                                store->journal_path,
+                                                nullptr);
         }
         store->journal_unsynced = 0;
     }
@@ -2840,6 +2871,7 @@ rocs_store_catalog_entry_new(n00b_store_t *store) _kargs
     entry->failed_seal_byte_estimate = 0;
     entry->failed_seal_base_address  = 0;
     entry->failed_seal_last_error    = N00B_STORE_OK;
+    entry->failed_seal_last_vfs_error = N00B_VFS_ERR_NONE;
     return entry;
 }
 
@@ -4086,7 +4118,8 @@ typedef struct {
 static void
 rocs_store_retain_failed_seal_job_locked(n00b_store_t          *store,
                                          rocs_store_seal_job_t *job,
-                                         n00b_err_t             err)
+                                         n00b_err_t             err,
+                                         n00b_err_t             vfs_error)
 {
     if (store == nullptr || job == nullptr || job->old_allocator == nullptr) {
         return;
@@ -4113,6 +4146,7 @@ rocs_store_retain_failed_seal_job_locked(n00b_store_t          *store,
     entry->failed_seal_byte_estimate = job->byte_estimate;
     entry->failed_seal_base_address  = job->base_address;
     entry->failed_seal_last_error    = err;
+    entry->failed_seal_last_vfs_error = vfs_error;
     rocs_store_catalog_insert_sorted(store, entry);
 }
 
@@ -4123,15 +4157,30 @@ rocs_store_retain_failed_seal_job_locked(n00b_store_t          *store,
 static void
 rocs_store_seal_job_fail_locked(n00b_store_t          *store,
                                 rocs_store_seal_job_t *job,
-                                n00b_err_t             err)
+                                n00b_err_t             err,
+                                n00b_err_t             vfs_error)
 {
-    n00b_eprintf("rocs: async seal of shard [|#|] failed (err [|#|]); "
+    if (vfs_error != N00B_VFS_ERR_NONE) {
+        n00b_atomic_store(&store->failed_seal_last_vfs_error, vfs_error);
+        if (vfs_error == N00B_VFS_ERR_NO_SPACE) {
+            n00b_atomic_add(&store->failed_seal_vfs_no_space, 1);
+        }
+        else if (vfs_error == N00B_VFS_ERR_IO) {
+            n00b_atomic_add(&store->failed_seal_vfs_io, 1);
+        }
+        else {
+            n00b_atomic_add(&store->failed_seal_vfs_other, 1);
+        }
+    }
+    n00b_eprintf("rocs: async seal of shard [|#|] failed "
+                 "(err [|#|], vfs [|#|]); "
                  "rotation already committed — records retained for retry "
                  "[|#|]\n",
                  job->shard_id,
                  (int64_t)err,
+                 (int64_t)vfs_error,
                  job->record_count);
-    rocs_store_retain_failed_seal_job_locked(store, job, err);
+    rocs_store_retain_failed_seal_job_locked(store, job, err, vfs_error);
     rocs_store_replenish_standby(store);
 }
 
@@ -4213,6 +4262,7 @@ rocs_store_seal_job_run(rocs_store_seal_job_t *job)
         .name              = "rocs_seal_image_scratch");
 
     n00b_err_t          err  = N00B_STORE_OK;
+    n00b_err_t          vfs_error = N00B_VFS_ERR_NONE;
     uint64_t            len  = 0;
     n00b_vfs_obj_stat_t stat = {};
     auto image_r = n00b_store_shard_seal(job->old_shard,
@@ -4231,13 +4281,18 @@ rocs_store_seal_job_run(rocs_store_seal_job_t *job)
         n00b_buffer_t *image = n00b_result_get(image_r);
         len                  = (uint64_t)n00b_buffer_len(image);
         auto write_r         = rocs_store_write_vfs_object(
-            store, job->object_path, image, .create_exclusive = true);
+            store,
+            job->object_path,
+            image,
+            .create_exclusive = true,
+            .vfs_error        = &vfs_error);
         if (n00b_result_is_err(write_r)) {
             err = n00b_result_get_err(write_r);
         }
         else {
             auto stat_r = n00b_vfs_stat(store->vfs, job->object_path);
             if (n00b_result_is_err(stat_r)) {
+                vfs_error = n00b_result_get_err(stat_r);
                 (void)n00b_vfs_delete(store->vfs, job->object_path);
                 err = N00B_STORE_ERR_VFS;
             }
@@ -4260,7 +4315,7 @@ rocs_store_seal_job_run(rocs_store_seal_job_t *job)
     n00b_mutex_lock(store->commit_lock);
 
     if (err != N00B_STORE_OK) {
-        rocs_store_seal_job_fail_locked(store, job, err);
+        rocs_store_seal_job_fail_locked(store, job, err, vfs_error);
         n00b_mutex_unlock(store->commit_lock);
         // Apply default retention even though THIS seal failed. Retention (drop
         // oldest sealed shards to fit retention_max_total_bytes) is what keeps a
@@ -4300,7 +4355,8 @@ rocs_store_seal_job_run(rocs_store_seal_job_t *job)
         job->old_shard->seal_ts = old_shard_seal_ts;
         rocs_store_seal_job_fail_locked(store,
                                         job,
-                                        n00b_result_get_err(catalog_r));
+                                        n00b_result_get_err(catalog_r),
+                                        N00B_VFS_ERR_NONE);
         n00b_mutex_unlock(store->commit_lock);
         // Same as the VFS-write failure above: retention must run on the
         // seal-failure path or a store at the cap can't self-heal (wax#475).
@@ -4393,7 +4449,8 @@ rocs_store_retry_failed_seal_jobs_once(n00b_store_t *store)
             n00b_mutex_lock(store->commit_lock);
             rocs_store_retain_failed_seal_job_locked(store,
                                                      &job,
-                                                     first_err);
+                                                     first_err,
+                                                     entry->failed_seal_last_vfs_error);
             n00b_mutex_unlock(store->commit_lock);
         }
         else {
@@ -4847,7 +4904,8 @@ rocs_store_seal_hot_shard_unlocked(n00b_store_t  *store,
             rot_seal_owned = true;
         }
 
-        n00b_err_t          rot_err  = N00B_STORE_OK;
+        n00b_err_t          rot_err       = N00B_STORE_OK;
+        n00b_err_t          rot_vfs_error = N00B_VFS_ERR_NONE;
         uint64_t            rot_len  = 0;
         n00b_vfs_obj_stat_t rot_stat = {};
         auto rot_image_r = n00b_store_shard_seal(old_shard,
@@ -4869,13 +4927,18 @@ rocs_store_seal_hot_shard_unlocked(n00b_store_t  *store,
             n00b_buffer_t *rot_image = n00b_result_get(rot_image_r);
             rot_len                  = (uint64_t)n00b_buffer_len(rot_image);
             auto rot_write_r         = rocs_store_write_vfs_object(
-                store, object_path, rot_image, .create_exclusive = true);
+                store,
+                object_path,
+                rot_image,
+                .create_exclusive = true,
+                .vfs_error        = &rot_vfs_error);
             if (n00b_result_is_err(rot_write_r)) {
                 rot_err = n00b_result_get_err(rot_write_r);
             }
             else {
                 auto rot_stat_r = n00b_vfs_stat(store->vfs, object_path);
                 if (n00b_result_is_err(rot_stat_r)) {
+                    rot_vfs_error = n00b_result_get_err(rot_stat_r);
                     (void)n00b_vfs_delete(store->vfs, object_path);
                     rot_err = N00B_STORE_ERR_VFS;
                 }
@@ -4913,7 +4976,10 @@ rocs_store_seal_hot_shard_unlocked(n00b_store_t  *store,
                 .byte_estimate     = old_shard->byte_estimate,
                 .base_address      = base_address,
             };
-            rocs_store_seal_job_fail_locked(store, &failed_job, rot_err);
+            rocs_store_seal_job_fail_locked(store,
+                                            &failed_job,
+                                            rot_err,
+                                            rot_vfs_error);
             return n00b_result_err(n00b_store_catalog_entry_t *, rot_err);
         }
 
@@ -4952,7 +5018,8 @@ rocs_store_seal_hot_shard_unlocked(n00b_store_t  *store,
             };
             rocs_store_seal_job_fail_locked(store,
                                             &failed_job,
-                                            n00b_result_get_err(rot_catalog_r));
+                                            n00b_result_get_err(rot_catalog_r),
+                                            N00B_VFS_ERR_NONE);
             return n00b_result_err(n00b_store_catalog_entry_t *,
                                    n00b_result_get_err(rot_catalog_r));
         }
@@ -12601,6 +12668,14 @@ n00b_store_memory_stats(n00b_store_t *store)
     stats.seal_active_writer_waits =
         n00b_atomic_load(&store->seal_active_writer_waits);
     stats.seal_worker_count = (uint64_t)store->seal_worker_count;
+    stats.failed_seal_last_vfs_error =
+        n00b_atomic_load(&store->failed_seal_last_vfs_error);
+    stats.failed_seal_vfs_no_space =
+        n00b_atomic_load(&store->failed_seal_vfs_no_space);
+    stats.failed_seal_vfs_io =
+        n00b_atomic_load(&store->failed_seal_vfs_io);
+    stats.failed_seal_vfs_other =
+        n00b_atomic_load(&store->failed_seal_vfs_other);
     rocs_store_seal_queue_snapshot(store->seal_queue,
                                    &stats.seal_queue_pending,
                                    &stats.seal_queue_in_flight);

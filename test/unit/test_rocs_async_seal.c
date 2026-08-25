@@ -58,7 +58,8 @@ new_memory_vfs() _kargs
 }
 
 typedef struct {
-    bool enabled;
+    bool       enabled;
+    n00b_err_t error;
 } fail_shard_write_t;
 
 typedef struct {
@@ -83,7 +84,9 @@ deny_shard_write_open(n00b_vfs_hook_ctx_t *ctx, void *cookie)
     }
 
     ctx->denied   = true;
-    ctx->deny_err = N00B_VFS_ERR_IO;
+    ctx->deny_err = state->error == N00B_VFS_ERR_NONE
+                        ? N00B_VFS_ERR_IO
+                        : state->error;
 }
 
 static void
@@ -231,6 +234,7 @@ test_async_seal_failure_retains_records(void)
 
     fail_shard_write_t fail_shards = {
         .enabled = false,
+        .error   = N00B_VFS_ERR_NO_SPACE,
     };
     CHECK(n00b_result_is_ok(n00b_vfs_hook_add(mount,
                                               N00B_VFS_HOOK_PRE_OPEN,
@@ -251,6 +255,11 @@ test_async_seal_failure_retains_records(void)
     n00b_store_memory_stats_t failed_stats = n00b_result_get(failed_stats_r);
     CHECK(failed_stats.failed_seal_jobs == 2);
     CHECK(failed_stats.failed_seal_records == 2);
+    CHECK(failed_stats.failed_seal_last_vfs_error
+          == N00B_VFS_ERR_NO_SPACE);
+    CHECK(failed_stats.failed_seal_vfs_no_space == 2);
+    CHECK(failed_stats.failed_seal_vfs_io == 0);
+    CHECK(failed_stats.failed_seal_vfs_other == 0);
     CHECK(failed_stats.sealed_records == 0);
 
     auto failed_visible_r = n00b_store_catalog_visible_entry_count(store);
@@ -272,6 +281,8 @@ test_async_seal_failure_retains_records(void)
 
     CHECK(stats.failed_seal_jobs == 0);
     CHECK(stats.failed_seal_records == 0);
+    CHECK(stats.failed_seal_last_vfs_error == N00B_VFS_ERR_NO_SPACE);
+    CHECK(stats.failed_seal_vfs_no_space == 2);
     CHECK(stats.sealed_records == 2);
     CHECK(stats.hot_record_count == 0);
 
